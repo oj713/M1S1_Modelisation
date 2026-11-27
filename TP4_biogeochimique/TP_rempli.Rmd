@@ -1,0 +1,403 @@
+---
+title: "TP_rempli"
+output: html_document
+---
+
+Simulation de la dynamique du phytoplancton, noté $P$, à l'aide du modèle de Gordon Riley développé en 1946.
+
+# Exercice 1: répresenter les données
+
+```{r, message=FALSE}
+library(deSolve)
+library(tidyverse)
+library(ggtext)
+library(ggpubr)
+
+data <- read_table("data.csv",
+  col_names = c( "Days", "I0", "T", "k", "z2", "Z", "Pt", "Nprime" ))
+
+head(data)
+```
+
+```{r}
+var_levels <- c("I0", "T", "k", "z2", "Z", "Pt", "Nprime")
+
+data_long <- data |>
+  pivot_longer(cols = I0:Nprime,
+               names_to = "Variable", 
+               values_to = "Valeur") |>
+  mutate(
+    Variable = factor(Variable,
+        levels = var_levels,
+        labels = c("Surface Irradiance (g cal/cm^2)", 
+                   "Temperature Surfcace (°C)", 
+                   "Attenuation lumineuse", 
+                   "MLD (m)", 
+                   "Zooplancton (gC/m2)", 
+                   "Phytoplancton (gC/m2)", 
+                   "Nutrient Depletion (mg-atom / m^3)")))
+
+ggplot(data_long, aes(x = Days, y = Valeur, col = Variable)) + 
+  geom_line() + geom_point() + 
+  facet_wrap(~ Variable, scales = "free_y", ncol = 2) + 
+  scale_color_manual(values = c("black", "darkred", "darkorange", "darkgrey",
+    "purple", "darkgreen", "orange"
+  )) + 
+  labs(x = "Temps (jours)", y = NULL) + 
+  theme_bw() + theme(legend.position = "none")
+```
+
+# Simuler la dynamique du phytoplancton
+
+L'évolution du phytoplancton dépend des variables externes $N'$, $I_0$,
+$T$, $k$, $z_2$ et $Z$.
+
+$$
+\frac{dP}{dt} =
+P \times \left(
+\frac{p I_0}{k z_1}
+\left(1 - e^{-k z_1}\right)
+\times N' \times V'
+- g Z
+- R_0 e^{rT}
+\right)
+$$
+**Dans l'équation suivante, identifiez la variable d'état, les variables externes, et les paramètres. Quelles informations vous manquent ?**
+
+La variable d'état est $P$, la concentration de phytoplancton. 
+Les variables externes (qui varient au cours du temps) sont l'irradiance $I0$, le profondeur de la couche euphotique $z_1$, la limitation de nutriments $N'$, la turbulence $V'$, la concentration du zooplancton $Z$, et la température $T$. 
+
+Les paramètres sont $p$, $k$, $g$, $R0$, et $r$...
+
+Il nous manque plusieurs variables pour continuer, tels que $V'$, $g$, $r$, $R0$, $z_1$, $p$...
+
+```{r}
+times <- data$Days
+n <- length(times)
+
+# paramètres
+p <- 2.5          # Réponse physiologique à la lumière
+Ieupho <- 0.0015  # Seuil lumineux de la zone euphotique
+g <- 0.0075       # Coefficient de broutage
+R0 <- 0.0175      # Respiration à 0 °C
+r <- 0.069        # Réponse physiologique à la température
+
+# Concentration initiale de phytoplancton
+P0 <- 3.4
+```
+
+Pour rendre le code plus lisible, nous écrivons :
+
+$$
+\frac{dP}{dt} = P \times \left(Ph \times N' \times V' - G - R\right)
+$$
+
+Les différents termes sont :
+
+**Profondeur de la zone euphotique :**
+
+$$
+z_1 = \frac{\ln(I_0 / I_{eupho})}{k}
+$$
+
+**Fraction de la couche de mélange située dans la zone euphotique :**
+
+$$
+V' = \min\left(\frac{z_1}{z_2}, 1\right)
+$$
+
+Si $z_1 < z_2$, seule une partie de la couche de mélange est éclairée.
+Si $z_1 \geq z_2$, toute la couche de mélange est éclairée.
+
+**Terme de croissance lié à la lumière :**
+
+$$
+Ph = \frac{p I_0}{k z_1}\left(1 - e^{-k z_1}\right)
+$$
+
+**Limitation par les nutriments :**
+
+$$
+N' \quad \text{est fourni dans le fichier de données.}
+$$
+
+**Broutage par le zooplancton :**
+
+$$
+G = g Z
+$$
+
+**Respiration :**
+
+$$
+R = R_0 e^{rT}
+$$
+
+Dans la suite, la colonne `Growth` contient le produit
+$Ph \times N' \times V'$.
+
+## Matrice de résultats
+
+```{r}
+var <- matrix(0, nrow = n, ncol = 6)
+colnames(var) <- c("z1", "Vprime", "Growth", "Grazing", "Respiration", "Phytoplancton")
+```
+
+### Par Euler
+
+```{r}
+for (i in 1:n) {
+  di <- slice(data, i)
+
+  z1 <- log(di$I0/Ieupho)/di$k
+  Vprime <- min(z1/di$z2, 1)
+  Ph <- (p*di$I0)*(1 - exp(-1 * di$k * z1))/(di$k * z1)
+  G <- g * di$Z
+  R <- R0 * exp(r * di$T)
+  
+  # Phytoplancton
+  Pi <- P0
+  if (i > 1) {
+    Pprev <- var[i-1, 6]
+    dT <- di$Days - data$Days[[i-1]]
+    # dPdt = P * (Ph * N' * V' - G - R)
+    Pi <- Pprev + 
+      Pprev * (Ph * di$Nprime * Vprime - G - R) * dT
+  }
+  
+  var[i,] <- c(z1, Vprime, Ph, G, R, Pi)
+}
+
+res <- cbind(data, var |> as.data.frame())
+
+head(res)
+
+# ggplot(res |> pivot_longer(z1:Phytoplancton), aes( x = Days, y = value, col = name)) + 
+# geom_line() + facet_wrap(~ name, scales="free_y")
+```
+
+```{r}
+ggplot(res, aes(x = Days)) + 
+  geom_point(aes(y = Pt, col = "Mesuré"), size = 3, shape = 8, stroke = 1.5) + 
+  geom_line(aes(y = Phytoplancton, col="Simulé"), linewidth = 1) + 
+  geom_point(aes(y = Phytoplancton, col="Simulé"), size = 2) +
+  scale_color_manual(values = c("Mesuré" = "lightblue3", "Simulé" = "black")) + 
+  labs(x = "Temps(jours)", 
+       y = "Biomasse de phytoplancton (mgC m<sup>-3</sup>)",
+       col = NULL, title = "Phytoplancton à Georges Bank") + 
+  theme_bw(base_size = 14) + 
+  theme(axis.title.y = ggtext::element_markdown())
+```
+Je constante que la simulation capture les deux blooms de phytoplancton, mais pas à la même intensité, surtout pour le deuxième bloom.
+
+# Décomposition des termes
+
+```{r}
+pressure <- res |>
+  pivot_longer(cols = Growth:Respiration,
+               names_to="Terme", values_to = "Valeur") |>
+  mutate(Terme = recode(Terme, Growth = "Croissance", Grazing = "Broutage", Respiration = "Respiration"))
+
+ggplot(pressure, aes( x= Days, y = Valeur, col = Terme, shape = Terme)) +
+  geom_line(linewidth = 1) + geom_point(size = 3) + 
+  scale_color_manual(values = c("Croissance" = "darkolivegreen3", 
+                                "Broutage" = "darkred", "Respiration" = "grey30")) + 
+  labs(x = "Temps (jours)", y = "Taux (jour<sup>-1</sup>)",
+       col = NULL, shape = NULL, title = "Termes affectant le phytoplancton") + 
+  theme_bw(base_size = 14) + 
+  theme(axis.title.y = ggtext::element_markdown())
+```
+On remarque que le broutage est caracterisé par une pique prononcée à la fin du printemps, pourtant que la croissance à une pique peu après mais plus attenuée. La respiration a relativement moins de variation, mais une legère pique est observée en automne.
+
+## Limitations par les nutriments et la lumière
+
+Représentez $N'$ et $V'$ sur un même graphique et interprétez leurs évolutions
+
+```{r, message = FALSE}
+plot_z1z2 <- ggplot(res, aes(x = Days)) + 
+  geom_line(aes(y = z1, col = "Euphotic depth")) + geom_point(aes(y = z1, col = "Euphotic depth")) + 
+  geom_line(aes(y = z2, col = "MLD")) + geom_point(aes(y = z2, col = "MLD")) + 
+  scale_color_manual(values = c("Euphotic depth" = "lightblue3", "MLD" = "darkred")) + 
+  labs(x = "Temps (jours)", y = "Depth (m)") + theme_bw() + 
+  theme(legend.position = "bottom")
+
+plot_NV <- ggplot(res, aes(x = Days)) + 
+  geom_line(aes(y = Nprime, col = "Nutrient Limitation")) + geom_point(aes(y = Nprime, col = "Nutrient Limitation")) + 
+  geom_line(aes(y = Vprime, col = "Turbulence")) + geom_point(aes(y = Vprime, col = "Turbulence")) + 
+  scale_color_manual(values = c("Nutrient Limitation" = "green3", "Turbulence" = "purple")) + 
+  labs(x = "Temps (jours)", y = "Correction factor", col = NULL) + theme_bw() + 
+  theme(legend.position = "bottom")
+
+ggarrange(plot_z1z2, plot_NV)
+```
+On peut voir que la limitation des nutriments et la turbence varient à peu près inversement, avec une baissé prononcée de $N'$ en automne. La turbulence et 1, son maximum, quand le MLD est moins profond que le profondeur de la couche euphotique : c'est-à-dire que tout le MLD est éclairé. Il n'y a pas de limitation de nutriments en hiver, quand la couche de mélange est profonde et il y a de la convection hivernale, mais au mesure que la température augmente et le MLD remonte les nutriments commence d'être limités.
+
+## Figure Bilan
+
+```{r}
+ybars <- res |>
+  select(Days, Phytoplancton) |>
+  tidyr::crossing(Y = -3:-7)
+  
+ggplot(res, aes(x = Days, col = Phytoplancton)) + 
+  geom_point(data = ybars, aes(y = Y), shape = 15, size = 9) + 
+  geom_line(aes(y = -z2), col = "black", linewidth = 1) + 
+  geom_line(aes(y = I0*50), col = "orange1", linewidth = 2) + 
+  scale_color_gradient(low = "white", "high" = "darkgreen") + 
+  labs(
+    x = "Temps (jours)", y = "MLD Profondeur (m) ; lumière x 50",
+    col = "Phytoplancton simulé", title = "Dynamique de l'écosystème à Georges Bank"
+  ) + 
+  theme_bw()
+```
+
+Dans le figure on peut voir que le MLD et la lumière incident suivent tous les deux une courbe avec un maximum en été en minimum en hiver. La concentration de phytoplancton est maximal au moment où le MLD et la lumière incidente augmentent, un phénomène qui s'explique par l'accumulation des nutriments d'hiver dans la couche euphotique après l'amincissement du MLD. Il y a une deuxième pique, moins prononcée, qui coincide avec le maximum de MLD.
+
+# Approximation numérique et comparaison avec intégration avec `lsoda`
+
+Contrairement à la méthode d’Euler utilisée ici, lsoda peut calculer des valeurs entre les dates fournies. Nous utilisons donc approxfun pour interpoler les variables externes entre les observations.
+
+```{r}
+parametres <- c(
+  p = p,
+  Ieupho = Ieupho,
+  g = g,
+  R0 = R0,
+  r = r
+)
+
+ini <- c(P = P0)
+
+funcs <- data |>
+  select(-Days, -Pt) |>
+  map(\(col) approxfun(data$Days, col, rule = 2))
+
+model <- function(t, xx, param) {
+  P <- xx[1]
+  
+  vars <- lapply(funcs, \(f) f(t))
+  
+  with(as.list(c(param, vars)), {
+    z1 <- log(I0/Ieupho)/k
+    Vprime <- min(z1 / z2, 1)
+    Ph <- (p * I0 / (k * z1)) * (1 - exp(-k * z1))
+    Growth <- Ph * Nprime * Vprime
+    G <- g*Z
+    R <- R0 * exp(r * `T`)
+    
+    dPdt <- P * (Growth - G - R)
+    
+    # dérivées dans une liste
+    list(c(dPdt))
+  })
+}
+
+solution_lsoda <- 
+  lsoda(y = ini, times = times, func = model, parms = parametres) |>
+  as.data.frame()
+
+res_lsoda <- cbind(res, P_lsoda = solution_lsoda$P)
+
+head(res_lsoda)
+```
+
+```{r}
+ggplot(res_lsoda, aes(x = Days)) + 
+  geom_point(aes(y = Pt, col = "Mesuré"), size = 3, shape = 8, stroke = 1.5) +
+  geom_line(aes(y = Phytoplancton, col = "Simulé Euler"), linewidth = 1) + 
+  geom_point(aes(y = Phytoplancton, col = "Simulé Euler"), size = 2) + 
+  geom_line(aes(y = P_lsoda, col = "Simulé lsoda"), linewidth = 1) + 
+  geom_point(aes(y = P_lsoda, col = "Simulé lsoda"), size = 2) + 
+  scale_color_manual(values = c(
+    "Mesuré" = "lightblue3", "Simulé Euler" = "purple", "Simulé lsoda" = "black")) + 
+  labs( x = "Temps (jours)", y = "Biomasse de phytoplancton (mgC m<sup>-3</sup>)",
+        col = NULL, title = "Phytoplancton mesuré et simulé") + 
+  theme_bw() + 
+  theme(axis.title.y = ggtext::element_markdown())
+```
+La méthode de `lsoda` est bien plus efficace à répresenter les données. Puisque la méthode de Euler a un delta t important entre chaque record, l'approximation n'arrive pas à répresenter les piques au même dégré. Il reste encore des petites discrépancies entre les résultats de `lsoda` et les vraies données, notablement au début de la deuxième pique, qui suggèrent que l'approximation des valeurs n'est pas tout à fait exacte.
+
+## Influence du pas de temps sur la méthode d'Euler
+
+Le code ci-dessous permet de comparer la méthode d’Euler à pas fin avec la solution obtenue par `lsoda`. Le paramètre `n_substeps` indique le nombre de sous-pas utilisés entre deux dates consécutives des données.
+
+1. Lancez la simulation avec `n_substeps <- 2`, puis avec `n_substeps <- 100`.
+2. Comparez, dans chaque cas, les courbes obtenues avec Euler et avec `lsoda`. Que constatez-vous ?
+3. À quoi sert le paramètre `n_substeps` ? Pourquoi les résultats d’Euler se rapprochent-ils de ceux de `lsoda` quand il augmente ?
+4. Testez d’autres valeurs de `n_substeps`. À partir de quelle valeur les deux résultats vous semblent-ils suffisamment proches ?
+
+**Expliquez en quelques phrases le lien entre la taille du pas de temps et la précision de la méthode d’Euler.**
+
+```{r}
+n_substeps_list <- c(2, 5, 100)
+
+execute_euler <- function(n_substeps) {
+  # création d'une grille fine qui inclut exactement les dates des données
+  
+  times_fine <- unlist(
+    lapply(seq_len(length(times) - 1), function(i) {
+      seq(from = times[i], to = times[i + 1], 
+          length.out = n_substeps + 1)[-(n_substeps + 1)]
+    }), 
+    use.names = FALSE
+  ) |> c(tail(times, 1))
+  
+  funcs <- data |>
+    select(-Days, -Pt) |>
+    map(\(col) approxfun(data$Days, col, rule = 2))
+  
+  P_euler_fine <- numeric(length(times_fine))
+  P_euler_fine[1] <- P0
+  
+  for (i in 2:length(P_euler_fine)) {
+    t <- times_fine[i]
+    vars <- lapply(funcs, \(f) f(t))
+  
+    dPdt <- with(vars, {
+      z1 <- log(I0/Ieupho)/k
+      Vprime <- min(z1 / z2, 1)
+      Ph <- (p * I0 / (k * z1)) * (1 - exp(-k * z1))
+      Growth <- Ph * Nprime * Vprime
+      G <- g*Z
+      R <- R0 * exp(r * `T`)
+      
+      P_euler_fine[i-1] * (Growth - G - R)
+    })
+    
+    dt_fine <- t - times_fine[i-1]
+    
+    P_euler_fine[i] <- P_euler_fine[i-1] + dPdt * dt_fine
+  }
+  
+  indices_observes <- match(times, times_fine)
+
+  P_euler_fine[indices_observes]
+}
+
+substeps_wide <- n_substeps_list |> lapply(execute_euler) |>
+    as.data.frame() |>
+    setNames(n_substeps_list)
+
+substeps_long <- substeps_wide |>
+    mutate(Days = res_lsoda$Days) |>
+    pivot_longer(cols = -Days, names_to = "Substeps", values_to = "Value") |>
+    mutate(Substeps = factor(Substeps, levels = n_substeps_list))
+
+ggplot(res_lsoda, aes(x = Days)) + 
+  geom_point(aes(y = Pt, col = "Mesuré"), size = 3, shape = 8, stroke = 1.5) + 
+  geom_line(aes(y = P_lsoda, col = "lsoda"), linewidth = 1) + 
+  geom_point(aes(y = P_lsoda, col = "lsoda"), size = 2) + 
+  geom_line(data = substeps_long, aes(y = Value, group = Substeps, col = Substeps)) + 
+  geom_point(data = substeps_long, aes(y = Value, col = Substeps)) + 
+  scale_color_manual(values = 
+      c("2" = "orange", "5" = "orangered", "100"="red", "lsoda"="purple", "Mesuré" = "lightblue3")) + 
+  labs(x = "Temps(jours)", y = "Phytoplancton", 
+       title = "Comparaison d'Euler à pas fin et de lsoda") + 
+  theme_bw()
+```
+
+```{r}
+# Écart maximal entre les deux simulations aux dates observées
+substeps_wide |>
+  lapply(\(col) max(abs(col - res_lsoda$P_lsoda)))
+```

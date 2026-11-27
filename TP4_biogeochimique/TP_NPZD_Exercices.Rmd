@@ -1,0 +1,574 @@
+---
+title: "TP de modélisation n°4 - M1 SdM"
+subtitle: "Votre premier modèle de biogéochimie marine sous R"
+author: "Corentin Clerc (corentin.clerc@locean.ipsl.fr)"
+date: "27 novembre 2026"
+output:
+  html_document:
+    toc: true
+    number_sections: false
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+![](/Users/clerc/Documents/MCF/Enseignements/Modélisation%20M1/2026/banner_ocean.jpeg)
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, eval = FALSE)
+```
+
+Cette séance vous permettra de simuler la dynamique du phytoplancton,
+noté $P$, à l'aide du modèle de Gordon Riley développé en 1946.
+
+Le modèle représente l'évolution du phytoplancton en fonction de
+variables environnementales.
+Nous le programmerons avec R sous RStudio.
+
+Vous pourrez utiliser deux méthodes d'intégration numérique :
+la méthode d'Euler et, en bonus, la fonction `lsoda`.
+
+Cette fois, une seule variable est simulée : le phytoplancton.
+Les autres variables, comme la température ou le zooplancton,
+sont des **variables externes** dont les valeurs sont fournies.
+
+La semaine prochaine, nous travaillerons sur un système NPZD dans
+lequel quatre variables d'état seront simulées : les nutriments,
+le phytoplancton, le zooplancton et les détritus.
+
+Les scripts de correction seront présentés et expliqués au fur et à
+mesure de la séance.
+
+# Exercice 1 : représenter les données du modèle
+
+Gordon Riley a mesuré plusieurs paramètres pour lesquels vous disposez
+d'une série temporelle dans la base de données data.csv..
+
+Suivez le script et n'hésitez pas à poser des questions.
+
+## Chargement des données
+
+Placez le fichier `data.csv` dans le même dossier que ce document.
+
+```{r chargement, echo=TRUE}
+# Charger les bibliothèques
+library(deSolve)    # Intégration numérique
+library(tidyverse)  # Manipulation des données et graphiques
+library(ggtext)     # Mise en forme de certains titres d'axes
+
+# Charger les données et nommer les colonnes
+data <- read_table("data.csv", col_names = FALSE)
+
+colnames(data) <- c(
+  "Days", "I0", "T", "k", "z2", "Z", "Pt", "Nprime"
+)
+```
+
+Prenez le temps de regarder les données.
+Que représentent ces variables ?
+Comment évoluent-elles au cours du temps ?
+Pourquoi ?
+Complétez les titres des graphiques avec les unités manquantes.
+
+```{r graphiques-donnees, fig.width=10, fig.height=12}
+# Regrouper les variables dans une seule colonne pour les représenter
+data_long <- data %>%
+  pivot_longer(
+    cols = c(I0, T, k, z2, Z, Pt, Nprime),
+    names_to = "Variable",
+    values_to = "Valeur"
+  )
+
+# Donner un titre à chaque panneau, dans l'ordre souhaité
+data_long$Variable <- factor(
+  data_long$Variable,
+  levels = c("I0", "T", "k", "z2", "Z", "Pt", "Nprime"),
+  labels = c(
+    "?",
+    "?",
+    "?",
+    "?",
+    "?",
+    "?",
+    "?"
+  )
+)
+
+ggplot(data_long, aes(x = Days, y = Valeur, colour = Variable)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ Variable, scales = "free_y", ncol = 2) +
+  scale_colour_manual(values = c(
+    "black", "darkred", "darkorange", "darkgrey",
+    "purple", "darkgreen", "orange"
+  )) +
+  labs(x = "Temps (jours)", y = NULL) +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+Chaque panneau possède sa propre échelle verticale.
+Il y a sept variables représentées : la huitième case reste vide.
+
+# Exercice 2 : simuler la dynamique du phytoplancton
+
+L'évolution du phytoplancton dépend des variables externes $N'$, $I_0$,
+$T$, $k$, $z_2$ et $Z$.
+
+Dans l'équation suivante, identifiez :
+
+- la variable d'état ;
+- les variables externes ;
+- les paramètres.
+
+Quelles informations vous manquent ?
+
+$$
+\frac{dP}{dt} =
+P \times \left(
+\frac{p I_0}{k z_1}
+\left(1 - e^{-k z_1}\right)
+\times N' \times V'
+- g Z
+- R_0 e^{rT}
+\right)
+$$
+
+Nous allons coder les différents termes, puis résoudre l'équation avec
+la méthode d'Euler.
+Une version utilisant `lsoda` est proposée en bonus.
+
+## Paramètres et temps
+
+Nommez ces paramètres et donnez leurs unités.
+
+```{r parametres}
+# Les temps correspondent aux jours présents dans le fichier de données
+times <- data$Days
+n <- length(times)
+
+# Paramètres du modèle
+p <- 2.5          
+Ieupho <- 0.0015  
+g <- 0.0075       
+R0 <- 0.0175      
+r <- 0.069        
+
+# Concentration initiale de phytoplancton
+P0 <- 3.4
+```
+
+## Décomposition de l'équation
+
+Pour rendre le code plus lisible, nous écrivons :
+
+$$
+\frac{dP}{dt} = P \times \left(Ph \times N' \times V' - G - R\right)
+$$
+
+Les différents termes sont :
+
+**Profondeur de la zone euphotique :**
+
+$$
+z_1 = \frac{\ln(I_0 / I_{eupho})}{k}
+$$
+
+**Fraction de la couche de mélange située dans la zone euphotique :**
+
+$$
+V' = \min\left(\frac{z_1}{z_2}, 1\right)
+$$
+
+Si $z_1 < z_2$, seule une partie de la couche de mélange est éclairée.
+Si $z_1 \geq z_2$, toute la couche de mélange est éclairée.
+
+**Terme de croissance lié à la lumière :**
+
+$$
+Ph = \frac{p I_0}{k z_1}\left(1 - e^{-k z_1}\right)
+$$
+
+**Limitation par les nutriments :**
+
+$$
+N' \quad \text{est fourni dans le fichier de données.}
+$$
+
+**Broutage par le zooplancton :**
+
+$$
+G = g Z
+$$
+
+**Respiration :**
+
+$$
+R = R_0 e^{rT}
+$$
+
+Dans la suite, la colonne `Growth` contient le produit
+$Ph \times N' \times V'$.
+
+## Préparation de la matrice de résultats
+
+Les sorties seront enregistrées dans la matrice `var`.
+
+- Chaque **ligne** correspond à une date.
+- Chaque **colonne** correspond à une variable.
+
+Comment interpréter les valeurs de cette matrice ?
+
+```{r matrice}
+var <- matrix(0, nrow = n, ncol = 6)
+
+# Colonne 1 : z1, profondeur de la zone euphotique
+# Colonne 2 : Vprime
+# Colonne 3 : Growth, croissance totale
+# Colonne 4 : Grazing, broutage
+# Colonne 5 : Respiration
+# Colonne 6 : Phytoplankton
+
+# Concentration de phytoplancton à la première date
+var[1, 6] <- P0
+```
+
+## Option 1 : méthode d'Euler
+
+La méthode d'Euler permet de calculer la concentration à la date
+suivante :
+
+$$
+P_{i+1} = P_i + \left(\frac{dP}{dt}\right)_i \times \Delta t
+$$
+
+Ici, $\Delta t$ est la différence entre deux dates successives
+du fichier.
+Nous calculons d'abord les termes de l'équation, puis la nouvelle
+valeur de $P$.
+
+À vous de jouer !
+
+```{r euler}
+for (i in 1:n) {
+}
+```
+
+Regardez ensuite ce que contient le tableau `var`.
+
+```{r resultats-euler}
+# Transformer la matrice en tableau et nommer ses colonnes
+var <- as.data.frame(var)
+
+colnames(var) <- c(
+  "z1", "Vprime", "Growth", "Grazing",
+  "Respiration", "Phytoplankton"
+)
+
+# Associer les résultats aux données initiales
+res <- cbind(data, var)
+
+head(res)
+```
+
+## Comparaison entre simulation et observations
+
+```{r comparaison-euler, fig.width=9, fig.height=5}
+ggplot(res, aes(x = Days)) +
+  geom_point(
+    aes(y = Pt, colour = "Mesuré"),
+    size = 3, shape = 8, stroke = 1.5
+  ) +
+  geom_line(aes(y = Phytoplankton, colour = "Simulé"), linewidth = 1) +
+  geom_point(aes(y = Phytoplankton, colour = "Simulé"), size = 2) +
+  scale_colour_manual(values = c("Mesuré" = "lightblue3", "Simulé" = "black")) +
+  labs(
+    x = "Temps (jours)",
+    y = "Biomasse de phytoplancton (mgC m<sup>-3</sup>)",
+    colour = NULL,
+    title = "Phytoplancton à Georges Bank"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(axis.title.y = ggtext::element_markdown())
+```
+
+Que constatez-vous ?
+Les valeurs simulées sont-elles proches des valeurs mesurées ?
+
+# Exercice 3 : Décomposition des termes
+
+## Croissance, respiration et broutage
+
+Représentez l'évolution temporelle des trois termes.
+Que constatez-vous ?
+
+```{r pressions, fig.width=9, fig.height=5}
+pressure <- res %>%
+  pivot_longer(
+    cols = c(Growth, Grazing, Respiration),
+    names_to = "Terme",
+    values_to = "Valeur"
+  ) %>%
+  mutate(Terme = recode(
+    Terme,
+    Growth = "Croissance",
+    Grazing = "Broutage",
+    Respiration = "Respiration"
+  ))
+
+ggplot(pressure, aes(x = Days, y = Valeur, colour = Terme, shape = Terme)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = c(
+    "Croissance" = "darkolivegreen3",
+    "Broutage" = "darkred",
+    "Respiration" = "grey30"
+  )) +
+  labs(
+    x = "Temps (jours)",
+    y = "Taux (jour<sup>-1</sup>)",
+    colour = NULL,
+    shape = NULL,
+    title = "Termes affectant le phytoplancton"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(axis.title.y = ggtext::element_markdown())
+```
+
+## Limitations par les nutriments et la lumière
+
+Représentez $N'$ et $V'$ sur un même graphique et interprétez leurs
+évolutions.
+
+Pour interpréter $V'$, vous pouvez vous appuyer sur les profondeurs
+$z_1$ et $z_2$.
+
+```{r profondeurs, fig.width=9, fig.height=5}
+#plot z1 et z2
+```
+
+```{r limitations, fig.width=9, fig.height=5}
+#plot V' et N'
+```
+
+## Figure bilan
+
+Interprétez cette figure.
+
+
+```{r figure-bilan, fig.width=9, fig.height=6}
+ggplot(res) +
+  geom_line(aes(x = Days, y = -z2), colour = "black", linewidth = 1) +
+  geom_point(aes(x = Days, y = -3, colour = Phytoplankton), size = 9, shape = 15) +
+  geom_point(aes(x = Days, y = -4, colour = Phytoplankton), size = 9, shape = 15) +
+  geom_point(aes(x = Days, y = -5, colour = Phytoplankton), size = 9, shape = 15) +
+  geom_point(aes(x = Days, y = -6, colour = Phytoplankton), size = 9, shape = 15) +
+  geom_point(aes(x = Days, y = -7, colour = Phytoplankton), size = 9, shape = 15) +
+  geom_line(aes(x = Days, y = I0 * 50), colour = "orange1", linewidth = 2) +
+  scale_colour_gradient(low = "white", high = "darkgreen") +
+  labs(
+    x = "Temps (jours)",
+    y = "Profondeur (m) ; lumière × 50",
+    colour = "Phytoplancton simulé",
+    title = "Dynamique de l'écosystème à Georges Bank"
+  ) +
+  theme_bw(base_size = 14)
+```
+
+Surtout, si vous avez des questions, n'hésitez pas à me solliciter.
+
+Bonnes simulations !
+
+# Exercice 4 : approximation numérique et comparaison avec intégration avec `lsoda`
+
+Contrairement à la méthode d'Euler utilisée ici, `lsoda` peut calculer
+des valeurs entre les dates fournies.
+Nous utilisons donc `approxfun` pour interpoler les variables externes
+entre les observations.
+
+```{r lsoda}
+# Regrouper les paramètres
+parametres <- c(
+  p = p,
+  Ieupho = Ieupho,
+  g = g,
+  R0 = R0,
+  r = r
+)
+
+# Condition initiale
+ini <- c(P = P0)
+
+# Fonctions d'interpolation des variables externes.
+# En dehors des dates fournies, rule = 2 utilise la valeur du bord.
+k_func <- approxfun(data$Days, data$k, rule = 2)
+I0_func <- approxfun(data$Days, data$I0, rule = 2)
+z2_func <- approxfun(data$Days, data$z2, rule = 2)
+N_func <- approxfun(data$Days, data$Nprime, rule = 2)
+T_func <- approxfun(data$Days, data$T, rule = 2)
+Z_func <- approxfun(data$Days, data$Z, rule = 2)
+
+# Fonction décrivant le modèle
+model <- function(t, xx, param) {
+
+  P <- xx[1]
+
+  # Valeurs des variables externes au temps t
+  k <- k_func(t)
+  I0 <- I0_func(t)
+  z2 <- z2_func(t)
+  Nprime <- N_func(t)
+  temperature <- T_func(t)
+  Z <- Z_func(t)
+
+  with(as.list(param), {
+    z1 <- log(I0 / Ieupho) / k
+    Vprime <- min(z1 / z2, 1)
+
+    Ph <- (p * I0 / (k * z1)) * (1 - exp(-k * z1))
+    Growth <- Ph * Nprime * Vprime
+
+    G <- g * Z
+    R <- R0 * exp(r * temperature)
+
+    dPdt <- P * (Growth - G - R)
+
+    # lsoda attend les dérivées dans une liste
+    list(c(dPdt))
+  })
+}
+
+# Résoudre le modèle aux dates des données
+solution_lsoda <- as.data.frame(
+  lsoda(y = ini, times = times, func = model, parms = parametres)
+)
+
+# Associer les résultats aux données initiales
+res_lsoda <- cbind(data, P_lsoda = solution_lsoda$P)
+
+head(res_lsoda)
+```
+
+## Comparaison avec les observations
+
+```{r comparaison-lsoda, fig.width=9, fig.height=5}
+ggplot(res_lsoda, aes(x = Days)) +
+  geom_point(
+    aes(y = Pt, colour = "Mesuré"),
+    size = 3, shape = 8, stroke = 1.5
+  ) +
+  geom_line(aes(y = P_lsoda, colour = "Simulé avec lsoda"), linewidth = 1) +
+  geom_point(aes(y = P_lsoda, colour = "Simulé avec lsoda"), size = 2) +
+  scale_colour_manual(values = c(
+    "Mesuré" = "lightblue3",
+    "Simulé avec lsoda" = "black"
+  )) +
+  labs(
+    x = "Temps (jours)",
+    y = "Biomasse de phytoplancton (mgC m<sup>-3</sup>)",
+    colour = NULL,
+    title = "Phytoplancton simulé avec lsoda"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(axis.title.y = ggtext::element_markdown())
+```
+
+Comparez les résultats obtenus avec Euler et avec `lsoda`.
+Les deux méthodes n'utilisent pas les variables externes exactement de
+la même façon : Euler utilise leur valeur au début de chaque intervalle,
+tandis que `lsoda` utilise des valeurs interpolées entre les dates. 
+
+
+## Influence du pas de temps sur la méthode d’Euler
+
+Le code ci-dessous permet de comparer la méthode d’Euler à pas fin avec la solution obtenue par `lsoda`. Le paramètre `n_substeps` indique le nombre de sous-pas utilisés entre deux dates consécutives des données.
+
+1. Lancez la simulation avec `n_substeps <- 2`, puis avec `n_substeps <- 100`.
+2. Comparez, dans chaque cas, les courbes obtenues avec Euler et avec `lsoda`. Que constatez-vous ?
+3. À quoi sert le paramètre `n_substeps` ? Pourquoi les résultats d’Euler se rapprochent-ils de ceux de `lsoda` quand il augmente ?
+4. Testez d’autres valeurs de `n_substeps`. À partir de quelle valeur les deux résultats vous semblent-ils suffisamment proches ?
+
+**Expliquez en quelques phrases le lien entre la taille du pas de temps et la précision de la méthode d’Euler.**
+
+
+```{r}
+# Nombre de sous-pas entre deux dates observées
+n_substeps <- 2
+
+# Créer une grille fine qui inclut exactement les dates des données
+times_fine <- unlist(
+  lapply(seq_len(length(times) - 1), function(i) {
+    seq(
+      from = times[i],
+      to = times[i + 1],
+      length.out = n_substeps + 1
+    )[-(n_substeps + 1)]
+  }),
+  use.names = FALSE
+)
+times_fine <- c(times_fine, tail(times, 1))
+
+# Interpoler les variables externes comme dans lsoda
+k_func  <- approxfun(data$Days, data$k,      rule = 2)
+I0_func <- approxfun(data$Days, data$I0,     rule = 2)
+z2_func <- approxfun(data$Days, data$z2,     rule = 2)
+N_func  <- approxfun(data$Days, data$Nprime, rule = 2)
+T_func  <- approxfun(data$Days, data$T,      rule = 2)
+Z_func  <- approxfun(data$Days, data$Z,      rule = 2)
+
+# Euler à pas fin
+P_euler_fine <- numeric(length(times_fine))
+P_euler_fine[1] <- P0
+
+for (i in seq_len(length(times_fine) - 1)) {
+  t <- times_fine[i]
+
+  k_i  <- k_func(t)
+  I0_i <- I0_func(t)
+  z2_i <- z2_func(t)
+  N_i  <- N_func(t)
+  T_i  <- T_func(t)
+  Z_i  <- Z_func(t)
+
+  z1 <- log(I0_i / Ieupho) / k_i
+  Vprime <- min(z1 / z2_i, 1)
+  Ph <- (p * I0_i / (k_i * z1)) * (1 - exp(-k_i * z1))
+
+  Growth <- Ph * N_i * Vprime
+  G <- g * Z_i
+  R <- R0 * exp(r * T_i)
+
+  dPdt <- P_euler_fine[i] * (Growth - G - R)
+  dt_fine <- times_fine[i + 1] - times_fine[i]
+
+  P_euler_fine[i + 1] <- P_euler_fine[i] + dPdt * dt_fine
+}
+
+# Comparer les résultats aux dates des données
+indices_observes <- match(times, times_fine)
+
+comparaison <- data.frame(
+  Days = times,
+  Euler_fin = P_euler_fine[indices_observes],
+  lsoda = res_lsoda$P_lsoda
+)
+
+ggplot(comparaison, aes(x = Days)) +
+  geom_line(aes(y = Euler_fin, colour = "Euler, pas fin")) +
+  geom_line(aes(y = lsoda, colour = "lsoda")) +
+  scale_colour_manual(values = c(
+    "Euler, pas fin" = "darkorange",
+    "lsoda" = "black"
+  )) +
+  labs(
+    x = "Temps (jours)",
+    y = "Phytoplancton simulé",
+    colour = NULL,
+    title = "Comparaison d'Euler à pas fin et de lsoda"
+  ) +
+  theme_bw()
+
+# Écart maximal entre les deux simulations aux dates observées
+max(abs(comparaison$Euler_fin - comparaison$lsoda))
+```
+
