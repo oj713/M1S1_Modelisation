@@ -1,0 +1,780 @@
+---
+title: "Modélisation — TP 5 : Complexifier un modèle de biogéochimie marine, Rempli"
+author: "Omi Johnson & Rosalie Le Maître"
+date: "Décembre 2026"
+output:
+  html_document:
+    toc: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Complexifier un modèle de biogéochimie marine.
+
+## Objectifs
+
+- Analyser un modèle biogéochimique simple à partir d'un script R.
+- Identifier les variables, les équations et les paramètres d'un modèle.
+- Comparer les méthodes d'intégration d'Euler et de `lsoda`.
+- Ajouter une variable d'état au modèle et vérifier la conservation de la masse.
+- Ajouter une variable externe (forçage) au modèle.
+- Réaliser un test de sensibilité sur un paramètre.
+
+## Organisation
+
+- **Partie A — Modèle NPZD** : réalisée ensemble en séance, non notée. Elle présente le modèle, le code R, `lsoda` et un test de sensibilité.
+- **Partie B — Ajout d'une variable d'état** : à réaliser en autonomie, à partir du texte de projet fourni séparément.
+- **Partie C — Ajout d'une variable externe** : à réaliser en autonomie, à partir du modèle de la partie B et du forçage associé à votre projet.
+
+Le modèle est sans dimension spatiale : il décrit des concentrations dans une boîte d'eau bien mélangée.
+
+# Partie A — Modèle NPZD
+
+Le modèle comporte quatre compartiments : les nutriments $N$, le phytoplancton $P$, le zooplancton $Z$ et les détritus $D$. Les concentrations sont exprimées en $\mathrm{mgC\,m^{-3}}$, le temps en jours.
+
+## 1. Équations et paramètres
+
+À partir du code ci-dessous, écrivez le système d'équations différentielles. Identifiez les variables d'état et les paramètres. Définissez-les, indiquez leurs unités et les valeurs des paramètres. Précisez également les conditions initiales et l'unité des termes des équations.
+
+La croissance du phytoplancton est limitée par la concentration en nutriments :
+
+$$r_P = r_{\max}\frac{N}{K_N+N}.$$
+
+Complétez le tableau.
+
+| Symbole | Définition | Unité | Valeur |
+|:-----------------|:------------------|:-----------------|-----------------:|
+| $N$ | Nutriments | $\mathrm{mgC\,m^{-3}}$ | 1 |
+| $P$ | Phytoplancton | $\mathrm{mgC\,m^{-3}}$ | 0.1 |
+| $Z$ | Zooplancton | $\mathrm{mgC\,m^{-3}}$ | 0.1 |
+| $D$ | Détritus | $\mathrm{mgC\,m^{-3}}$ | 0 |
+| $r_{\max}$ | Taux maximal de croissance | $j^{-1}$ | 2 |
+| $K_N$ | Constante de demi-saturation en nutriments | $\mathrm{mgC\,m^{-3}}$ | 1 |
+| $g_Z$ | Coefficient de broutage | $(\mathrm{mgC\,m^{-3}})^{-1}j^{-1}$ | 1 |
+| $m_Z$ | Coefficient de mortalité densité-dépendante | $(\mathrm{mgC\,m^{-3}})^{-1}j^{-1}$ | 0.2 |
+| $s_Z$ | Fraction de broutage non ingérée | sans unité | 0.5 |
+
+**Variables externes :**
+
+<!-- Y a-t-il des variables externes dans ce modèle ? Justifiez. -->
+
+Non, c'est un système fermé. Toutes les variables sont des variables d'état/internes.
+
+**Système d'équations :**
+
+$$\frac{dN}{dt} = -r_P P
+\qquad
+\frac{dP}{dt} = P (r_P - g_Z Z)$$
+
+$$\frac{dZ}{dt} = (1 - s_Z) g_Z P Z - m_Z Z^2
+\qquad
+\frac{dD}{dt} = s_Zg_ZPZ+m_ZZ^2$$
+
+## 2. Schéma du modèle
+
+Dessinez le modèle en représentant les quatre compartiments et les flux de carbone entre eux. Indiquez sur chaque flèche le processus correspondant.
+
+**Votre schéma :**
+
+<!-- Insérez votre schéma ici ou dessinez-le dans votre compte rendu. -->
+
+![](schema_partieA.png)
+
+## 3. Simulation avec la méthode d'Euler
+
+Comme dans le TP précédent, nous enregistrons les résultats dans une matrice `var` : chaque ligne correspond à un pas de temps et chaque colonne à une variable d'état. La méthode d'Euler explicite calcule, à chaque pas de temps, les dérivées à partir des valeurs courantes, puis les utilise pour calculer les valeurs du pas de temps suivant.
+
+Exécutez le code et décrivez l'évolution de chaque compartiment. Indiquez le pas de temps et la durée simulée, puis interprétez les résultats.
+
+```{r parametres-A}
+# Paramètres du modèle
+rmax_P <- 2  # Taux maximal de croissance du phytoplancton (jour^-1)
+K_N <- 1     # Constante de demi-saturation en nutriments (mgC m^-3)
+g_Z <- 1     # Coefficient de broutage (jour^-1 (mgC m^-3)^-1)
+m_Z <- 0.2   # Coefficient de mortalité quadratique (jour^-1 (mgC m^-3)^-1)
+s_Z <- 0.5   # Fraction du broutage non ingérée (sans unité)
+
+# Conditions initiales (mgC m^-3)
+N_init <- 1
+P_init <- 0.1
+Z_init <- 0.1
+D_init <- 0
+
+# Temps (jours)
+dt <- 0.1      # Pas de temps
+t_max <- 60    # Durée de la simulation
+time <- seq(0, t_max, by = dt)
+n <- length(time)  # Nombre de pas de temps
+```
+
+### Préparation de la matrice de résultats
+
+```{r matrice-A}
+var <- matrix(0, nrow = n, ncol = 4)
+colnames(var) <- c("N", "P", "Z", "D")
+
+# Conditions initiales au premier pas de temps
+var[1, ] <- c(N_init, P_init, Z_init, D_init)
+```
+
+### Intégration par Euler
+
+```{r simulation-A}
+for (i in seq_len(n - 1)) {
+  N <- var[i, "N"]
+  P <- var[i, "P"]
+  Z <- var[i, "Z"]
+  D <- var[i, "D"]
+
+  r_P <- rmax_P * N / (K_N + N)
+
+  dN_dt <- -r_P * P
+  dP_dt <- r_P * P - g_Z * P * Z
+  dZ_dt <- (1 - s_Z) * g_Z * P * Z - m_Z * Z^2
+  dD_dt <- m_Z * Z^2 + s_Z * g_Z * P * Z
+
+  var[i + 1, "N"] <- N + dN_dt * dt
+  var[i + 1, "P"] <- P + dP_dt * dt
+  var[i + 1, "Z"] <- Z + dZ_dt * dt
+  var[i + 1, "D"] <- D + dD_dt * dt
+}
+
+# Associer le temps aux résultats, comme dans le TP précédent
+res <- data.frame(Days = time, var)
+head(res)
+```
+
+```{r graphique-A, fig.width=9, fig.height=5}
+matplot(time, var, type = "l", lty = 1,
+        col = c("blue", "darkgreen", "red", "purple"),
+        ylim = c(0, max(var)),
+        xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+        main = "Évolution temporelle du modèle NPZD")
+legend("right", legend = c("Nutriments (N)", "Phytoplancton (P)",
+                           "Zooplancton (Z)", "Détritus (D)"),
+       col = c("blue", "darkgreen", "red", "purple"), lty = 1, cex = 0.8)
+```
+
+**Interprétation :**
+
+<!-- Décrivez ici les évolutions observées et les processus qui les expliquent. -->
+
+Le pas de temps est de 0.1 jours (2,4 heures), et la durée est de 60 jours.
+
+Nutriments (N): C'est maxmimum à t=0, puis diminue fortement et devient nul à partir du jour 4. Utilisation par la photosynthèse sans remplacement.
+
+Phytoplancton (P): Il y a une forte augmentation jusqu'à $0.8 \mathrm{mgC\,m^{-3}}$ entre le jour 0 et le jour 4, après une diminution jusqu'à être nul autour du jour 15. La phytoplancton augmente tant qu'il y a des nutriments, mais après la manque de nutriments limite la croissance et le broutage diminue la concentration jusqu'à zéro.
+
+Zooplancton (Z): Il y a une augmentation plus modérée jusqu'à $0.4 \mathrm{mgC\,m^{-3}}$ entre les jours 0 et 10, puis une lente diminution qui se rapproche du montant initial. La pique décalée de zooplancton corréspond à l'augmentation de phytoplancton et ainsi de forage pour le broutage, mais la diminution de phytoplancton force une réduction de zooplankton aussi.
+
+Détritus (D): Augmentation sigmoïde avec point d'inflexion au jour 8 et stabilisation autour de $1 \mathrm{mgC\,m^{-3}}$. Accumulation des entités morts de phytoplancton et zooplancton, mais avec stabilisation dûe aux limites de production de l'écosystème.
+
+## 4. Conservation de la masse
+
+Dans ce modèle fermé, la somme $N+P+Z+D$ doit rester constante. Calculez cette somme à chaque pas de temps et vérifiez l'écart maximal à la valeur initiale. Expliquez l'origine d'un éventuel petit écart numérique.
+
+```{r conservation-A}
+total_A <- rowSums(var)
+max(abs(total_A - total_A[1]))
+```
+
+**Conclusion :**
+
+<!-- Indiquez si la masse est conservée et justifiez votre réponse. -->
+
+Le petit écart numérique s'explique par les erreurs implicites de la répresentation des chiffres dans l'ordinateur, qui introduit des écarts infimes des valeurs. Vu la petite taille de l'écart, on peut considérer la différence nulle.
+
+## 5. Intégration avec `lsoda`
+
+Comme dans le TP précédent, nous pouvons aussi utiliser `lsoda`, du package `deSolve`. Contrairement à la boucle d'Euler, nous ne calculons pas nous-mêmes chaque pas : nous fournissons les conditions initiales, les paramètres, les pas de temps auxquels nous voulons les résultats et une fonction qui calcule les dérivées. `lsoda` adapte ses pas internes ; les valeurs de `times` sont les pas de temps de sortie.
+
+Si nécessaire, installez une fois le package avec `install.packages("deSolve")` dans la console, puis exécutez le code suivant.
+
+```{r lsoda-A}
+library(deSolve)
+
+# Vecteurs nommés de paramètres et de conditions initiales
+parametres <- c(rmax_P = rmax_P, K_N = K_N, g_Z = g_Z,
+                m_Z = m_Z, s_Z = s_Z)
+ini <- c(N = N_init, P = P_init, Z = Z_init, D = D_init)
+
+# La fonction reçoit le temps, l'état courant et les paramètres.
+modele_npzd <- function(t, xx, param) {
+  with(as.list(c(xx, param)), {
+    r_P <- rmax_P * N / (K_N + N)
+
+    dN_dt <- -r_P * P
+    dP_dt <- r_P * P - g_Z * P * Z
+    dZ_dt <- (1 - s_Z) * g_Z * P * Z - m_Z * Z^2
+    dD_dt <- m_Z * Z^2 + s_Z * g_Z * P * Z
+
+    # Les dérivées sont renvoyées dans le même ordre que ini.
+    list(c(dN_dt, dP_dt, dZ_dt, dD_dt))
+  })
+}
+
+# Les sorties sont demandées aux mêmes pas de temps que pour Euler.
+res_lsoda <- as.data.frame(
+  lsoda(y = ini, times = time, func = modele_npzd, parms = parametres)
+)
+head(res_lsoda)
+```
+
+Le modèle NPZD est ici autonome : ses équations ne dépendent pas explicitement du temps et aucune variable externe n'est fournie. L'argument `t` reste néanmoins nécessaire dans la fonction appelée par `lsoda`. Si un modèle utilise une variable externe qui varie dans le temps, il faut la fournir à la fonction, par exemple par interpolation avec `approxfun` comme dans le TP précédent.
+
+Comparez les deux simulations.
+
+```{r comparaison-methodes-A, fig.width=9, fig.height=6}
+# Traits continus : Euler ; pointillés : lsoda
+couleurs <- c("blue", "darkgreen", "red", "purple")
+matplot(time, var, type = "l", lty = 1, col = couleurs,
+        ylim = range(var, as.matrix(res_lsoda[, c("N", "P", "Z", "D")])),
+        xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+        main = "Comparaison d'Euler et de lsoda")
+matlines(res_lsoda$time, res_lsoda[, c("N", "P", "Z", "D")],
+         lty = 2, col = couleurs)
+legend("right", legend = c("N", "P", "Z", "D"),
+       col = couleurs, lty = 1, cex = 0.8)
+legend("topright", legend = c("Euler", "lsoda"),
+       col = "black", lty = c(1, 2), cex = 0.8)
+
+# Écart maximal entre méthodes sur l'ensemble des pas de temps
+difmax = max(abs(var - as.matrix(res_lsoda[, c("N", "P", "Z", "D")])))
+
+paste("Difmax =", difmax)
+```
+
+Les deux simulations sont presque identique, avec l'écart maximal de seulement $0.02 \mathrm{mgC\,m^{-3}}$. Ça indique que le choix du pas de temps est suffisament fine pour bien approximer l'intégrale. L'écart entre les resultats d'Euler et `lsoda` semble maximal au niveau de la pique de phytoplancton.
+
+## 6. Test de sensibilité
+
+Un test de sensibilité consiste à faire varier un seul paramètre, en gardant tout le reste identique, pour comprendre son effet sur le modèle. Le code ci-dessous place la simulation d'Euler dans une fonction qui prend en argument la valeur de la mortalité quadratique $m_Z$. Il relance ensuite le modèle pour plusieurs valeurs et compare les résultats.
+
+Pour réaliser un test de sensibilité sur un autre paramètre, vous devrez adapter l'argument de la fonction, les valeurs testées et les variables représentées.
+
+```{r sensibilite-A, fig.width=10, fig.height=5}
+# Simulation d'Euler pour une valeur donnée de m_Z
+simuler_npzd <- function(m_Z_test) {
+  v <- matrix(0, nrow = n, ncol = 4)
+  colnames(v) <- c("N", "P", "Z", "D")
+  v[1, ] <- c(N_init, P_init, Z_init, D_init)
+
+  for (i in seq_len(n - 1)) {
+    N <- v[i, "N"]
+    P <- v[i, "P"]
+    Z <- v[i, "Z"]
+    D <- v[i, "D"]
+
+    r_P <- rmax_P * N / (K_N + N)
+
+    dN_dt <- -r_P * P
+    dP_dt <- r_P * P - g_Z * P * Z
+    dZ_dt <- (1 - s_Z) * g_Z * P * Z - m_Z_test * Z^2
+    dD_dt <- m_Z_test * Z^2 + s_Z * g_Z * P * Z
+
+    v[i + 1, ] <- c(N + dN_dt * dt, P + dP_dt * dt,
+                    Z + dZ_dt * dt, D + dD_dt * dt)
+  }
+  v
+}
+
+# Valeurs testées : faible, référence (0.2) et forte mortalité
+valeurs_mZ <- c(0.05, 0.2, 0.5)
+couleurs_mZ <- c("steelblue", "black", "firebrick")
+resultats <- lapply(valeurs_mZ, simuler_npzd)
+
+# Comparaison du zooplancton et des détritus
+par(mfrow = c(2, 2))
+for (variable in c("N","P","Z", "D")) {
+  matplot(time, sapply(resultats, function(v) v[, variable]),
+          type = "l", lty = 1, lwd = 2, col = couleurs_mZ,
+          xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+          main = paste("Sensibilité de", variable, "à m_Z"))
+}
+legend("right", legend = paste("m_Z =", valeurs_mZ),
+       col = couleurs_mZ, lty = 1, lwd = 2, cex = 0.8)
+par(mfrow = c(1, 1))
+```
+
+**Interprétation :**
+
+Décrivez l'effet de $m_Z$ sur $Z$ et sur $D$. Quelle valeur donne la plus forte production de détritus à la fin de la simulation ? Pourquoi ?
+
+<!-- Interprétez ici les résultats du test de sensibilité. -->
+
+Un plus petit $m_Z$ induit à $Z$ une pique d'abondance plus prononcée, une pique plus tard dans le temps, et un taux de diminution réduite. L'abondance de zooplancton est limité par la mortalité, donc logiquement moins de mortalité est corrélé à plus de zooplancton.
+
+Un plus petit $m_Z$ induit à $D$ une stabilisation à une concentration réduite. Moins de mortalité de zooplancton est corrélé à moins de zooplancton.
+
+# Partie B — Ajout d'une variable d'état
+
+Un texte de projet, fourni séparément, décrit la variable d'état à ajouter au modèle NPZD, ses interactions avec les autres compartiments et ses paramètres. Adaptez le modèle de la partie A en suivant les consignes ci-dessous. Présentez vos réponses, votre code et vos résultats dans ce document ; vous pouvez ajouter des blocs R si nécessaire.
+
+*Mésozooplancton et lumière: Sujet 1*
+
+*Compartiment de mésozooplancton carnivore*
+
+## 1. Schéma du modèle
+
+Faites un schéma du modèle modifié. Représentez les compartiments, les interactions et les flux entre eux, ainsi que les éventuelles entrées et sorties du système. Nommez les processus représentés et expliquez les modifications apportées.
+
+**Votre schéma :**
+
+![Répresentation d'un système NPZD avec différentiation entre microzooplancton qui se nourrit sur le phytoplancton et le mésozooplancton qui se nourrit sur le microzooplancton.](schema_partieB.png)
+
+Les modifications apportées sont a) l'ajout de mésozooplancton, avec croissance répresenté par le prédation de microzooplancton et mortalité densité dépendante, b) remplacement de mortalité densité dépendante de microzooplancton par mortalité dû à la prédation par le mésozooplancton, c) détritus qui est supplémenté par le sloppy feeding de phytoplancton et microzooplancton, ainsi que la mortalité de mésozooplancton.
+
+## 2. Équations, variables et paramètres
+
+Écrivez le système d'équations différentielles complet du modèle modifié. Pour chaque nouveau terme, indiquez le processus représenté.
+
+Identifiez et définissez séparément la/les nouvelle(s) variable(s) d'état le(s) nouveau(x) paramètre(s). Précisez leurs unités, les conditions initiales des variables d'état et les valeurs de référence des paramètres.
+
+**Équations et définitions :**
+
+<!-- Ajoutez ici vos équations, tableaux et justifications. -->
+
+| Symbole | Définition | Unité | Valeur |
+|:-----------------|:------------------|:-----------------|-----------------:|
+| $N$ | Nutriments | $\mathrm{mgC\,m^{-3}}$ | 1 |
+| $P$ | Phytoplancton | $\mathrm{mgC\,m^{-3}}$ | 0.1 |
+| $microZ$ | Microzooplancton | $\mathrm{mgC\,m^{-3}}$ | 0.1 |
+| $mesoZ$ | Mésozooplancton | $\mathrm{mgC\,m^{-3}}$ | 0.1 |
+| $D$ | Détritus | $\mathrm{mgC\,m^{-3}}$ | 0 |
+| $r_{\max}$ | Taux maximal de croissance | $j^{-1}$ | 2 |
+| $K_N$ | Constante de demi-saturation en nutriments | $\mathrm{mgC\,m^{-3}}$ | 1 |
+| $g_{microZ}$ | Coefficient de broutage | $(\mathrm{mgC\,m^{-3}})^{-1}j^{-1}$ | 1 |
+| $s_{microZ}$ | Fraction de broutage non ingérée par le microzooplancton | sans unité | 0.5 |
+| $p_{mesoZ}$ | Coefficient de prédation | $(\mathrm{mgC\,m^{-3}})^{-1}j^{-1}$ | 0.7 |
+| $s_{mesoZ}$ | Fraction de prédation non ingérée par le mésozooplancton | sans unité | 0.3 |
+| $m_{mesoZ}$ | Coefficient de mortalité densité-dépendante de mésozooplancton | $(\mathrm{mgC\,m^{-3}})^{-1}j^{-1}$ | 0.2 |
+
+$$\frac{dN}{dt} = -r_P P
+\qquad
+\frac{dP}{dt} = P (r_P - g_{microZ} microZ)$$
+
+$$\frac{dmicroZ}{dt} = (1 - s_{microZ}) * g_{microZ} * P * microZ - p_{mesoZ} * microZ * mesoZ$$
+
+$$\frac{dmesoZ}{dt} = (1 - s_{mesoZ}) * p_{mesoZ} * microZ * mesoZ - m_{mesoZ} * mesoZ^2$$
+
+$$\frac{dD}{dt} = s_{microZ}*g_{microZ}*P*microZ+s_{mesoZ}*p_{mesoZ}*microZ*mesoZ + m_{mesoZ} * mesoZ^2$$
+
+## 3. Script du modèle modifié
+
+Modifiez le code de la partie A (voir cellules ci-dessous, les noms des cellules sont équivalent à la partie A) pour mettre en oeuvre votre système d'équations. Adaptez les paramètres, les conditions initiales, la matrice `var`, les dérivées et les mises à jour d'Euler aux variables de votre modèle.
+
+Réalisez une simulation de référence et représentez l'évolution temporelle des variables d'état. Précisez la durée de simulation, le pas de temps. Décrivez et interprétez les résultats.
+
+```{r parametres-B}
+# Définissez ici les paramètres du modèle modifié.
+# Paramètres du modèle
+rmax_P <- 2  # Taux maximal de croissance du phytoplancton (jour^-1)
+K_N <- 1     # Constante de demi-saturation en nutriments (mgC m^-3)
+g_microZ <- 1     # Coefficient de broutage (jour^-1 (mgC m^-3)^-1)
+s_microZ <- 0.5   # Fraction du broutage non ingérée (sans unité)
+p_mesoZ <- 0.7     # Coefficient de prédation (jour^-1 (mgC m^-3)^-1)
+s_mesoZ <- 0.3   # Fraction du prédation non ingérée (sans unité)
+m_mesoZ <- 0.2   # Coefficient de mortalité quadratique (jour^-1 (mgC m^-3)^-1)
+
+# Conditions initiales (mgC m^-3)
+N_init <- 1
+P_init <- 0.1
+microZ_init <- 0.1
+mesoZ_init <- 0.1
+D_init <- 0
+
+# Temps (jours)
+dt <- 0.1      # Pas de temps
+t_max <- 60    # Durée de la simulation
+time <- seq(0, t_max, by = dt)
+n <- length(time)  # Nombre de pas de temps
+```
+
+```{r matrice-B}
+# Définissez ici la matrice dans laquelle vous aller enregistrer vos simulations. 
+var_noforc <- matrix(0, nrow = n, ncol = 5)
+colnames(var_noforc) <- c("N", "P", "microZ", "mesoZ", "D")
+
+# Conditions initiales au premier pas de temps
+var_noforc[1, ] <- c(N_init, P_init, microZ_init, mesoZ_init, D_init)
+```
+
+```{r simulation-B}
+# Ajoutez ici le code nécessaire à la simulation.
+for (i in seq_len(n - 1)) {
+  N <- var_noforc[i, "N"]
+  P <- var_noforc[i, "P"]
+  microZ <- var_noforc[i, "microZ"]
+  mesoZ <- var_noforc[i, "mesoZ"]
+  D <- var_noforc[i, "D"]
+  
+  r_P <- rmax_P * N / (K_N + N)
+  
+  dN_dt <- -r_P * P
+  dP_dt <- P * (r_P  - g_microZ * microZ)
+  dmicroZ_dt <- (1 - s_microZ) * g_microZ * P * microZ - p_mesoZ * microZ * mesoZ
+  dmesoZ_dt <- (1 - s_mesoZ) * p_mesoZ * microZ * mesoZ - m_mesoZ * mesoZ^2
+  dD_dt <- s_microZ * g_microZ * P * microZ + s_mesoZ * p_mesoZ * microZ * mesoZ + m_mesoZ * mesoZ^2
+
+  var_noforc[i + 1, "N"] <- N + dN_dt * dt
+  var_noforc[i + 1, "P"] <- P + dP_dt * dt
+  var_noforc[i + 1, "microZ"] <- microZ + dmicroZ_dt * dt
+  var_noforc[i + 1, "mesoZ"] <- mesoZ + dmesoZ_dt * dt
+  var_noforc[i + 1, "D"] <- D + dD_dt * dt
+}
+
+# Associer le temps aux résultats, comme dans le TP précédent
+res_noforc <- data.frame(Days = time, var_noforc)
+head(res_noforc)
+```
+
+```{r graphique-B, fig.width=9, fig.height=5}
+# Ajoutez ici le code nécessaire aux graphiques.
+matplot(time, var_noforc, type = "l", lty = 1,
+        col = c("blue", "darkgreen", "red", "purple", "pink"),
+        ylim = c(0, max(var_noforc)),
+        xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+        main = "Évolution temporelle du modèle NPmicroZmesoZD")
+legend("right", legend = c("Nutriments (N)", "Phytoplancton (P)",
+                           "Microzooplancton (microZ)", "Mesozooplancton (mesoZ)", "Détritus (D)"),
+       col = c("blue", "darkgreen", "red", "purple", "pink"), lty = 1, cex = 0.8)
+```
+
+**Interprétation :**
+
+<!-- Décrivez et interprétez ici les dynamiques obtenues. -->
+
+Le pas de temps est de 0.1 jours (2,4 heures), et la durée est de 60 jours.
+
+Nutriments (N): C'est maxmimum à t=0, puis diminue fortement et devient nul à partir du jour 4. Utilisation par la photosynthèse réalisée par le phytoplancton, sans remplacement (système fermé).
+
+Phytoplancton (P): Il y a une forte augmentation jusqu'à $0.8 \mathrm{mgC\,m^{-3}}$ entre le jour 0 et le jour 4, après une diminution jusqu'à être nul autour du jour 15. La phytoplancton augmente tant qu'il y a des nutriments, mais après la manque de nutriments limite la croissance et le broutage par le microzooplancton diminue la concentration jusqu'à zéro vers le jour 16.
+
+Microzooplancton (Z): Il y a une augmentation plus modérée jusqu'à $0.35 \mathrm{mgC\,m^{-3}}$ entre les jours 0 et 9, puis une diminution jusqu'à être nul autour du jour 22. Le pic décalé de microzooplancton correspond à l'augmentation de phytoplancton et ainsi un broutage augmenté, mais la diminution de phytoplancton force une réduction de microzooplankton aussi. La diminution est également due à la prédation par le mésozooplancton.
+
+Mésozooplancton (Z): Il y a une augmentation modérée entre les jours 7 et 15, puis une lente diminution qui se rapproche du montant initial. Le pic décalé de mésozooplancton correspond à l'augmentation de microzooplancton et ainsi une prédation augmentée, mais la diminution de microzooplancton force une réduction de mésozooplancton aussi. La mortalité est densité-dépendante alors le taux de mortalité diminue avec la diminution de densité.
+
+Détritus (D): Augmentation sigmoïde avec point d'inflexion au jour 8 et stabilisation autour de $1,2 \mathrm{mgC\,m^{-3}}$. Accumulation des entités morts de phytoplancton, microzooplancton, et mésozooplancton, mais avec stabilisation due aux limites de production de l'écosystème.
+
+## 4. Conservation de la masse
+
+Établissez le bilan de masse attendu pour votre modèle. Vérifiez-le numériquement à chaque pas de temps, par exemple en calculant l'écart maximal à la masse initiale si le système est fermé. Interprétez les résultats et les éventuels écarts numériques.
+
+```{r conservation-B}
+# Calculez ici le bilan de masse.
+total_A <- rowSums(var_noforc)
+
+paste("Bilan de masse attendu =", total_A[1], "mgC m^-3")
+
+paste("L'écart maximal à la masse initiale =", max(abs(total_A - total_A[1])))
+```
+
+**Conclusion :**
+
+L'écart maximal est très petit (8.88e-16) et est probablement du à l'erreur de la répresentation des chiffres par l'ordinateur plutôt qu'un problème avec le modèle. La masse est conservée au fil du temps.
+
+## 5. Test de sensibilité
+
+Choisissez un paramètre pertinent pour votre problématique et justifiez votre choix. Faites varier ce seul paramètre en conservant les autres paramètres et les conditions initiales identiques. Comparez au moins trois valeurs, dont la valeur de référence, en précisant leurs unités et en justifiant la plage choisie. Représentez les résultats, puis interprétez l'effet du paramètre sur la dynamique du modèle. Vous pouvez vous inspirer du code de la partie A.
+
+On va choisir le paramètre $p_{mesoZ}$ ($\mathrm{mgC\,m^{-3}}$), la prédation de microzooplancton par le mésozooplancton. On s'intéresse à l'impact de prédation par le mésozooplancton sur l'abondance de microzooplancton et de phytoplancton. On choisit une plage de -50% à +50% de la valeur initiale pour encadrer les variations réalistes du taux de prédation.
+
+```{r sensibilite-B}
+# Ajoutez ici le code du test de sensibilité et les graphiques.
+# Simulation d'Euler pour une valeur donnée de p_mesoZ
+simuler_npmicrozmesozd <- function(p_mesoZ_test) {
+  # Conditions initiales
+  v <- matrix(0, nrow = n, ncol = 5)
+  colnames(v) <- c("N", "P", "microZ", "mesoZ", "D")
+  v[1, ] <- c(N_init, P_init, microZ_init, mesoZ_init, D_init)
+
+  for (i in seq_len(n - 1)) {
+    N <- v[i, "N"]
+    P <- v[i, "P"]
+    microZ <- v[i, "microZ"]
+    mesoZ <- v[i, "mesoZ"]
+    D <- v[i, "D"]
+    
+    r_P <- rmax_P * N / (K_N + N)
+    
+    dN_dt <- -r_P * P
+    dP_dt <- P * (r_P  - g_microZ * microZ)
+    dmicroZ_dt <- (1 - s_microZ) * g_microZ * P * microZ - p_mesoZ_test * microZ * mesoZ
+    dmesoZ_dt <- (1 - s_mesoZ) * p_mesoZ_test * microZ * mesoZ - m_mesoZ * mesoZ^2
+    dD_dt <- s_microZ * g_microZ * P * microZ + s_mesoZ * p_mesoZ_test * microZ * mesoZ + m_mesoZ * mesoZ^2
+  
+    v[i + 1, "N"] <- N + dN_dt * dt
+    v[i + 1, "P"] <- P + dP_dt * dt
+    v[i + 1, "microZ"] <- microZ + dmicroZ_dt * dt
+    v[i + 1, "mesoZ"] <- mesoZ + dmesoZ_dt * dt
+    v[i + 1, "D"] <- D + dD_dt * dt
+  }
+  
+  v
+}
+
+# Valeurs testées : faible, référence (0.2) et forte mortalité
+valeurs_p_mesoZ <- c(0.35, 0.525, .7, 0.875, 1.05)
+couleurs_p_mesoZ <- c("red", "orange", "green", "blue", "purple")
+resultats <- lapply(valeurs_p_mesoZ, simuler_npmicrozmesozd)
+
+# Comparaison du zooplancton et des détritus
+par(mfrow = c(2, 3))
+for (variable in c("N","P","microZ", "mesoZ", "D")) {
+  matplot(time, sapply(resultats, function(v) v[, variable]),
+          type = "l", lty = 1, lwd = 2, col = couleurs_p_mesoZ,
+          xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+          main = paste("Sensibilité de", variable, "à p_mesoZ"))
+}
+legend("bottomright", legend = paste("p_mesoZ =", valeurs_p_mesoZ),
+       col = couleurs_p_mesoZ, lty = 1, lwd = 2, cex = 0.8)
+par(mfrow = c(1, 1))
+```
+
+**Interprétation et bilan :**
+
+<!-- Commentez les résultats, les limites du modèle et leur lien avec votre problématique. -->
+
+L'augmentation du $p_{mesoZ}$ entrainent les conséquences suivantes :
+
+- Pas de changement de la concentration de nutriments
+- Augmentation de la concentration finale stabilisée de phytoplancton, mais pas de changement sur le pic
+- Baisse de l'intensité du pic de microzooplancton aussi qu'un pic plus tôt. Le taux de diminuation subséquent de zooplancton est également légèrement plus intense.
+- Augmentation de l'intensité du pic de mésozooplancton aussi qu'un pic plus tôt. La pente de diminution subséquente de zooplancton est également légèrement plus intense.
+- Pas de changement majeur pour le détritus, rélation non-linéaire avec petits changements dans la pente et le point de stabilisation.
+
+La diminution du $p_{mesoZ}$ entrainent les conséquences inverses.
+
+# Partie C — Ajout d'une variable externe
+
+Dans cette partie, vous ajoutez à votre modèle de la partie B une variable externe, aussi appelée forçage : une grandeur qui varie dans le temps et influence le modèle, mais qui n'est pas simulée par celui-ci. Votre texte de projet indique si vous devez utiliser la **température** ou la **lumière**.
+
+*On a la lumière*
+
+## Générer les forçages
+
+Pour gagner du temps, le code ci-dessous génère les deux forçages à partir du vecteur `time` de votre simulation. Placez-le après la définition de `time` dans votre script. Vous n'utiliserez que le forçage correspondant à votre projet.
+
+- **Température** (°C) : vague de chaleur de 5 °C. Elle augmente linéairement du jour 10 au jour 20, puis reste constante.
+- **Lumière** (sans unité, entre 0 et 1) : intensité lumineuse relative lors du passage de l'hiver au printemps.
+
+```{r forcages, fig.width=9, fig.height=4}
+# Température (°C) : 15 °C, puis +5 °C du jour 10 au jour 20
+T_ref <- 15
+temperature <- T_ref + 5 * (time>10) * (time<20)
+
+# Lumière relative (sans unité) : transition progressive de l'hiver au printemps
+I_min <- 0.1
+I_max <- 1
+lumiere <- I_min + (I_max - I_min) / (1 + exp(-(time - 30) / 8))
+
+par(mfrow = c(1, 2))
+plot(time, temperature, type = "l", lwd = 2, col = "darkred",
+     xlab = "Temps (jours)", ylab = "Température (°C)",
+     main = "Forçage de température")
+plot(time, lumiere, type = "l", lwd = 2, col = "orange",
+     ylim = c(0, 1), xlab = "Temps (jours)", ylab = "Lumière relative (sans unité)",
+     main = "Forçage de lumière")
+par(mfrow = c(1, 1))
+```
+
+## Effet du forçage dans le modèle
+
+Selon votre projet, le forçage modifie un processus du modèle. Le texte de projet précise les paramètres à utiliser ; les formulations suivantes sont données comme point de départ.
+
+**Lumière : effet sur la croissance du phytoplancton.** La croissance dépend à la fois des nutriments et de la lumière :
+
+$$r_P(t) = r_{\max}\frac{N}{K_N+N}\times\frac{I(t)}{K_I+I(t)}.$$
+
+**Température : effet sur la mortalité du zooplancton.** Le coefficient de mortalité dépend exponentiellement de la température :
+
+$$m_Z(t) = m_{Z,\mathrm{ref}}\,e^{\beta\,(T(t)-T_{\mathrm{ref}})}.$$
+
+| Symbole | Définition | Unité | Valeur indicative |
+|:-----------------|:-----------------|:-----------------|-----------------:|
+| $I(t)$ | Lumière relative | sans unité | forçage fourni |
+| $K_I$ | Constante de demi-saturation en lumière | sans unité | 0.3 |
+| $T(t)$ | Température | °C | forçage fourni |
+| $T_{\mathrm{ref}}$ | Température de référence | °C | 15 |
+| $\beta$ | Sensibilité exponentielle de la mortalité à la température | $\mathrm{°C^{-1}}$ | 0.5 |
+
+## À vous de jouer : Script avec forçage
+
+Modifiez le script de la partie B. Avec Euler, utilisez la valeur du forçage au pas de temps courant, par exemple `lumiere[i]` ou `temperature[i]`, dans le calcul des dérivées. Comparez les résultats des parties B et C, interprétez.
+
+```{r parametres-C}
+# Définissez ici les paramètres du modèle modifié.
+# Paramètres du modèle
+rmax_P <- 2  # Taux maximal de croissance du phytoplancton (jour^-1)
+K_N <- 1     # Constante de demi-saturation en nutriments (mgC m^-3)
+K_I <- 0.3  # Contstante de demi-saturation en lumière (sans unité)
+g_microZ <- 1     # Coefficient de broutage (jour^-1 (mgC m^-3)^-1)
+s_microZ <- 0.5   # Fraction du broutage non ingérée (sans unité)
+p_mesoZ <- 0.7     # Coefficient de prédation (jour^-1 (mgC m^-3)^-1)
+s_mesoZ <- 0.3   # Fraction du prédation non ingérée (sans unité)
+m_mesoZ <- 0.2   # Coefficient de mortalité quadratique (jour^-1 (mgC m^-3)^-1)
+
+# Conditions initiales (mgC m^-3)
+N_init <- 1
+P_init <- 0.1
+microZ_init <- 0.1
+mesoZ_init <- 0.1
+D_init <- 0
+
+# Temps (jours)
+dt <- 0.1      # Pas de temps
+t_max <- 60    # Durée de la simulation
+time <- seq(0, t_max, by = dt)
+n <- length(time)  # Nombre de pas de temps
+
+# Définition de I(t)
+# Lumière relative (sans unité) : transition progressive de l'hiver au printemps
+I_min <- 0.1
+I_max <- 1
+lumiere <- I_min + (I_max - I_min) / (1 + exp(-(time - 30) / 8))
+```
+
+```{r matrice-C}
+# Définissez ici la matrice dans laquelle vous aller enregistrer vos simulations. 
+var_forc <- matrix(0, nrow = n, ncol = 5)
+colnames(var_forc) <- c("N", "P", "microZ", "mesoZ", "D")
+
+# Conditions initiales au premier pas de temps
+var_forc[1, ] <- c(N_init, P_init, microZ_init, mesoZ_init, D_init)
+```
+
+```{r simulation-C}
+# Ajoutez ici le code nécessaire à la simulation et aux graphiques.
+for (i in seq_len(n - 1)) {
+  N <- var_forc[i, "N"]
+  P <- var_forc[i, "P"]
+  microZ <- var_forc[i, "microZ"]
+  mesoZ <- var_forc[i, "mesoZ"]
+  D <- var_forc[i, "D"]
+  
+  # Ajout de paramètre de lumière
+  I <- lumiere[i] 
+  r_P <- rmax_P * N / (K_N + N) * I / (K_I + I)
+  
+  dN_dt <- -r_P * P
+  dP_dt <- P * (r_P  - g_microZ * microZ)
+  dmicroZ_dt <- (1 - s_microZ) * g_microZ * P * microZ - p_mesoZ * microZ * mesoZ
+  dmesoZ_dt <- (1 - s_mesoZ) * p_mesoZ * microZ * mesoZ - m_mesoZ * mesoZ^2
+  dD_dt <- s_microZ * g_microZ * P * microZ + s_mesoZ * p_mesoZ * microZ * mesoZ + m_mesoZ * mesoZ^2
+
+  var_forc[i + 1, "N"] <- N + dN_dt * dt
+  var_forc[i + 1, "P"] <- P + dP_dt * dt
+  var_forc[i + 1, "microZ"] <- microZ + dmicroZ_dt * dt
+  var_forc[i + 1, "mesoZ"] <- mesoZ + dmesoZ_dt * dt
+  var_forc[i + 1, "D"] <- D + dD_dt * dt
+}
+
+# Associer le temps aux résultats, comme dans le TP précédent
+res_forc <- data.frame(Days = time, var_forc)
+head(res_forc)
+```
+
+```{r graphique-C, fig.width=9, fig.height=5}
+# Ajoutez ici le code pour afficher à la fois la simulation sans et avec forçage ( vous pouvez vous inspirer du code utilisé pour comparer lsoda et euler dans la partie A, en utilisant la matrice var_noforc créée en partie B pour votre modèle sans forçage et la matrice var_forc créée en partie C avec forçage).
+couleurs_p_mesoZ <- c("red", "orange", "green", "blue", "purple")
+matplot(time, var_noforc, type = "l", lty = 2, col = couleurs_p_mesoZ,
+        ylim = c(0, max(var_noforc)),
+        xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+        main = "Évolution temporelle du modèle NPmicroZmesoZD avec forçage de lumière")
+matlines(res_forc$Days, var_forc[, c("N", "P", "microZ", "mesoZ", "D")],
+         lty = 1, lwd=2, col = couleurs_p_mesoZ)
+legend("right", legend = c("Nutriments (N)", "Phytoplancton (P)",
+                           "Microzooplancton (microZ)", "Mesozooplancton (mesoZ)", "Détritus (D)"),
+       col = couleurs_p_mesoZ, lty = 1, cex = 0.8)
+legend("topright", legend = c("Sans forçage", "Avec forçage"),
+       col = "black", lty = c(1, 2), cex = 0.8)
+```
+
+**Interprétation :**
+
+<!-- Décrivez et interprétez ici l'effet du forçage. -->
+
+Nutriments (N): La pente de diminution est plus faible. La concentration atteint toujours 0, mais au jour 25 plutôt que jour 5. La limitation de la lumière à t=0 (hiver) réduit la photosynthèse et l'utilisation des nutriments.
+
+Phytoplancton (P): L'intensité du pic de phytoplancton est beaucoup plus faible, à 0.45 $\mathrm{mgC\,m^{-3}}$, est plus tard dans le temps (jour 10). La pente de diminution est elle aussi plus faible et le point de stabilisation est plus que 0, environ 0.1 $\mathrm{mgC\,m^{-3}}$. Le pic est plus faible et plus tard parce que la limitation de l'hiver va réduire le taux de croissance maximale. Le point de stabilisation est plus que 0 parce que l'intensité lumineuse n'atteint jamais 1.
+
+Microzooplancton (microZ): On remarque les mêmes effets que le phytoplancton: un pic moins intense plus tard dans le temps. Mais au contraire la concentration finale reste 0 comme sans forçage. Les changements de pic réflète l'intensité réduite et décalé de leur broutage, le phytoplancton.
+
+Mésozooplancton (mesoZ): Le pic de mésozooplancton est légèrement reduit et fortement décalé dans le temps. Les concentrations finales restent les mêmes. L'intensité réduit de changement est du à la cascade de l'effet de forçage, qui est reduit par un pourcentage pour chaque étape trophique.
+
+Détritus (D): Le taux d'augmentation est plus lent, avec point d'inflexion à 13 jours plutôt que 5. Le point de stabilisation finale est un peu plus faible. Les taux de croissance réduites de tous les espèces réduisent aussi l'accumulation des morts. La concentration finale de phytoplancton augmentée compense pour le détritus final réduit.
+
+En général, on remarque les taux de croissance réduits et pics de concentration plus tard dans le temps.
+
+On note que notre modèle ne comptent pas la mortalité naturelle de phytoplancton ni de microzooplancton parce qu'on travaille avec l'assomption que presque 100% de mortalité est due au broutage ou à la prédation. Pourtant, on remarque que la concentration finale de phytoplancton dans le modèle avec forçage est plus que 0, parce qu'il n'y plus de broutage et tous les microzooplanctons sont morts. Ce n'est pas réaliste parce que il y aurait forcement des morts naturelles en absence des nutriments. Cet effet ne se voit que pour la version avec forçage de lumière, peut-être parce que la concentration de microzooplancton maximale devient suffisament petit pour ne plus pouvoir consommer tout le phytoplancton. On pourrait résoudre ce limite du modèle en ajoutant la mortalité naturelle de phytoplancton et microzooplancton.
+
+## BONUS. Test de sensibilité au forçage
+
+Choisissez un paramètre qui contrôle l'effet du forçage, faites varier ce seul élément puis interprétez l'effet sur la dynamique.
+
+```{r sensibilite-C}
+# Ajoutez ici le code du test de sensibilité et les graphiques.
+simuler_npmicrozmesozd_forcage <- function(K_I_test) {
+  # Conditions initiales
+  v <- matrix(0, nrow = n, ncol = 5)
+  colnames(v) <- c("N", "P", "microZ", "mesoZ", "D")
+  v[1, ] <- c(N_init, P_init, microZ_init, mesoZ_init, D_init)
+
+  for (i in seq_len(n - 1)) {
+    N <- v[i, "N"]
+    P <- v[i, "P"]
+    microZ <- v[i, "microZ"]
+    mesoZ <- v[i, "mesoZ"]
+    D <- v[i, "D"]
+    
+    # Ajout de paramètre de lumière
+    # on n'a pas besoin de changer le vecteur lumière déja défini
+    I <- lumiere[i] 
+    r_P <- rmax_P * N / (K_N + N) * I / (K_I_test + I)
+    
+    dN_dt <- -r_P * P
+    dP_dt <- P * (r_P  - g_microZ * microZ)
+    dmicroZ_dt <- (1 - s_microZ) * g_microZ * P * microZ - p_mesoZ * microZ * mesoZ
+    dmesoZ_dt <- (1 - s_mesoZ) * p_mesoZ * microZ * mesoZ - m_mesoZ * mesoZ^2
+    dD_dt <- s_microZ * g_microZ * P * microZ + s_mesoZ * p_mesoZ * microZ * mesoZ + m_mesoZ * mesoZ^2
+  
+    v[i + 1, "N"] <- N + dN_dt * dt
+    v[i + 1, "P"] <- P + dP_dt * dt
+    v[i + 1, "microZ"] <- microZ + dmicroZ_dt * dt
+    v[i + 1, "mesoZ"] <- mesoZ + dmesoZ_dt * dt
+    v[i + 1, "D"] <- D + dD_dt * dt
+  }
+  
+  v
+}
+
+# Valeurs testées : faible, référence et forte mortalité
+valeurs_K_I <- c(0.15, 0.3, 0.45)
+couleurs_K_I <- c("orange", "green", "purple")
+resultats <- lapply(valeurs_K_I, simuler_npmicrozmesozd_forcage)
+
+# Comparaison du zooplancton et des détritus
+par(mfrow = c(2, 3))
+for (variable in c("N","P","microZ", "mesoZ", "D")) {
+  matplot(time, sapply(resultats, function(v) v[, variable]),
+          type = "l", lty = 1, lwd = 2, col = couleurs_K_I,
+          xlab = "Temps (jours)", ylab = "Concentration (mgC m-3)",
+          main = paste("Sensibilité de", variable, "à K_I"))
+}
+legend("bottomright", legend = paste("K_I =", valeurs_K_I),
+       col = couleurs_K_I, lty = 1, lwd = 2, cex = 0.8)
+par(mfrow = c(1, 1))
+```
+
+**Interprétation et limites:**
+
+Avec une augmentation de la demi-constante de saturation de lumière, on remarque des effets presques identiques à ceux de l'ajout de forçage: des pics réduits, plus tard dans le temps, et une concentration finale de phytoplancton augmentée. Parce que un $K_I$ plus élévé répresente un retard de l'atteinte de la valeur maximale de lumière, il répresente aussi un effet limitant plus intense de la lumière avec les mêmes effets que l'ajout de forçage.
+
+Du point de vue d'une perspective biologique, ces résultats indiquent que la limitation de la photosynthèse par la lumière joue un rôle crucial dans la détermination des concentrations de phytoplancton et tout le réseau trophique, avec concentrations maximales diminuées.
+
+
+
+
